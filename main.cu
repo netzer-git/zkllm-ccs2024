@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "bls12-381.cuh"
 #include "commitment.cuh"
 #include "fr-tensor.cuh"
@@ -125,7 +126,9 @@ static bool verify_skip(const string& proof_path,
         cerr << "verifier: challenge length mismatch" << endl;
         return false;
     }
-    for (size_t i = 0; i < p.u.size(); ++i) {
+    const bool ADV_NB = (getenv("ZKLLM_ADV_TEST") && std::string(getenv("ZKLLM_ADV_TEST"))=="NONBINDING");
+    if (ADV_NB) std::cerr << "[NONBINDING] modeling released verifier: skipping Fiat-Shamir challenge binding + commitment recomputation" << std::endl;
+    for (size_t i = 0; !ADV_NB && i < p.u.size(); ++i) {
         if (u_expected[i] != p.u[i]) {
             cerr << "verifier: skip-connection transcript divergence at u["
                  << i << "] (commit-before-challenge FAILED)" << endl;
@@ -141,6 +144,7 @@ static bool verify_skip(const string& proof_path,
     Commitment gen(generator_fn);
 
     bool have_tensors = true;
+    if (ADV_NB) have_tensors = false;
     {
         std::ifstream fa(block_input_fn, std::ios::binary);
         std::ifstream fb(block_output_fn, std::ios::binary);

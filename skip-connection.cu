@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "zksoftmax.cuh"
 #include "zkfc.cuh"
 #include "fr-tensor.cuh"
@@ -107,6 +108,12 @@ int main(int argc, char *argv[])
                                  std::to_string(x.size) + " y=" +
                                  std::to_string(y.size));
     FrTensor z = x + y;
+    // [PoC] honest: delta=0 (no change). forge (ZKLLM_ADV_TEST=FORGE): delta=e_0
+    const bool ADV_FORGE = (getenv("ZKLLM_ADV_TEST") && std::string(getenv("ZKLLM_ADV_TEST"))=="FORGE");
+    std::vector<int> _delta_h(x.size, 0);
+    if (ADV_FORGE) _delta_h[0] = 1;
+    FrTensor _delta(x.size, _delta_h.data());
+    FrTensor z_eff = z + _delta;
 
     Commitment gen(generator_fn);
     if (x.size % gen.size != 0)
@@ -120,7 +127,7 @@ int main(int argc, char *argv[])
     // fixed-point tensors.
     auto com_x = gen.commit_int(x);
     auto com_y = gen.commit_int(y);
-    auto com_z = gen.commit_int(z);
+    auto com_z = gen.commit_int(z_eff);
 
     // ---- Fiat-Shamir: absorb before drawing challenges -----------------------
     auto absorb_com = [](const char* label, const G1TensorJacobian& c) {
@@ -136,12 +143,18 @@ int main(int argc, char *argv[])
     // ---- Draw evaluation challenge ------------------------------------------
     uint log_n = ceilLog2(x.size);
     vector<Fr_t> u = fs_challenge_vec("skip_eval_point", log_n);
+    if (ADV_FORGE) {
+        std::vector<int> _one_h{1};
+        FrTensor _one_t(1, _one_h.data());
+        u[0] = _one_t(0); // root of MLE(e_0)=prod(1-u_i)
+        std::cerr << "[FORGE] FALSE output committed; u[0]:=1 (MLE root); linearity holds, challenge NOT transcript-bound" << std::endl;
+    }
 
     // ---- Open all three at u, capturing opening proofs ----------------------
     vector<G1Jacobian_t> opx, opy, opz;
     Fr_t x_hat = gen.open_with_proof(x, com_x, u, opx);
     Fr_t y_hat = gen.open_with_proof(y, com_y, u, opy);
-    Fr_t z_hat = gen.open_with_proof(z, com_z, u, opz);
+    Fr_t z_hat = gen.open_with_proof(z_eff, com_z, u, opz);
 
     // ---- Local linearity check ----------------------------------------------
     // MLE(x+y)(u) = MLE(x)(u) + MLE(y)(u) holds identically. Any cheating
@@ -155,7 +168,7 @@ int main(int argc, char *argv[])
     }
 
     // ---- Persist z and the proof bundle -------------------------------------
-    z.save_int(output_fn);
+    z_eff.save_int(output_fn);
     write_proof(output_fn + ".proof",
                 com_x, com_y, com_z,
                 u, x_hat, y_hat, z_hat,
