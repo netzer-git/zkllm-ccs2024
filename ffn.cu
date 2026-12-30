@@ -18,18 +18,6 @@ static void absorb_weight_commitment(const char* label, const Weight& w) {
     fs_absorb_bytes(label, host.data(), host.size() * sizeof(G1Jacobian_t));
 }
 
-// Absorb the raw field-element contents of an FrTensor into the transcript.
-static void absorb_fr_tensor(const char* label, const FrTensor& t) {
-    if (t.size == 0) {
-        fs_absorb_bytes(label, nullptr, 0);
-        return;
-    }
-    std::vector<Fr_t> host(t.size);
-    cudaMemcpy(host.data(), t.gpu_data,
-               t.size * sizeof(Fr_t), cudaMemcpyDeviceToHost);
-    fs_absorb_bytes(label, host.data(), host.size() * sizeof(Fr_t));
-}
-
 int main(int argc, char *argv[])
 {
 
@@ -91,9 +79,6 @@ int main(int argc, char *argv[])
     FrTensor swiglu_values = FrTensor::from_int_bin("swiglu-table.bin");
     tLookupRangeMapping swiglu(-(1 << 21), 1 << 22, swiglu_values);
 
-    // Commit the SwiGLU lookup table before any segment challenge is drawn
-    swiglu.commit_table(gate_proj.generator);
-
     FrTensor input = FrTensor::from_int_bin(input_file_name);
     auto up_out = up_layer(input);
     auto up_out_ = up_rescale(up_out);
@@ -105,12 +90,10 @@ int main(int argc, char *argv[])
 
     auto &swiglu_out = p.first, &swiglu_m = p.second;
 
-    // Bind every SwiGLU witness tensor into the transcript before any
-    // SwiGLU-related challenge is drawn.
-    absorb_fr_tensor("ffn/up_out",     up_out_);
-    absorb_fr_tensor("ffn/gate_out",   gate_out_);
-    absorb_fr_tensor("ffn/swiglu_out", swiglu_out);
-    absorb_fr_tensor("ffn/swiglu_m",   swiglu_m);
+    // Commit the SwiGLU lookup witness (input, output, multiplicities) before
+    // any SwiGLU-related challenge is drawn. The commitments, not the
+    // cleartext tensors, go into the transcript; swiglu.prove() reuses them.
+    swiglu.commit_witness(gate_out_, swiglu_out, swiglu_m, gate_proj.generator);
 
     auto temp_rand = fs_challenge_vec("ffn/swiglu_seg", 3);
     auto swiglu_u = fs_challenge_vec("ffn/swiglu_u", ceilLog2(seq_len * hidden_dim));

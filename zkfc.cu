@@ -138,17 +138,31 @@ Polynomial zkip_step_poly(const FrTensor& a, const FrTensor& b, const Fr_t& u)
     
 }
 
-Fr_t zkip(const Fr_t& claim, const FrTensor& a, const FrTensor& b, const vector<Fr_t>& u, vector<Polynomial>& proof)
+// Rounds run over u[n-1], u[n-2], ..., u[0] (the original recursion order).
+static Fr_t zkip_impl(const Fr_t& claim, const FrTensor& a, const FrTensor& b, vector<Fr_t>& u, size_t n, vector<Polynomial>& proof)
 {
-    if (!u.size()) return claim;
-    auto p = zkip_step_poly(a, b, u.back());
+    if (!n) return claim;
+    auto p = zkip_step_poly(a, b, u[n-1]);
     proof.push_back(p);
     if (claim != p(TEMP_ZERO) + p(TEMP_ONE)) throw std::runtime_error("claim != p(0) + p(1)");
+    const Fr_t c = fs_round_challenge("zkip/round", p, u[n-1]);
+    u[n-1] = c;
     uint N_in = a.size, N_out = (1 << ceilLog2(a.size)) >> 1;
     FrTensor new_a(N_out), new_b(N_out);
-    zkip_reduce_kernel<<<(N_out+FrNumThread-1)/FrNumThread,FrNumThread>>>(a.gpu_data, b.gpu_data, new_a.gpu_data, new_b.gpu_data, u.back(), N_in, N_out);
+    zkip_reduce_kernel<<<(N_out+FrNumThread-1)/FrNumThread,FrNumThread>>>(a.gpu_data, b.gpu_data, new_a.gpu_data, new_b.gpu_data, c, N_in, N_out);
     cudaDeviceSynchronize();
-    return zkip(p(u.back()), new_a, new_b, {u.begin(), u.end()-1}, proof);
+    return zkip_impl(p(c), new_a, new_b, u, n - 1, proof);
+}
+
+Fr_t zkip(const Fr_t& claim, const FrTensor& a, const FrTensor& b, vector<Fr_t>& u, vector<Polynomial>& proof)
+{
+    return zkip_impl(claim, a, b, u, u.size(), proof);
+}
+
+Fr_t zkip(const Fr_t& claim, const FrTensor& a, const FrTensor& b, const vector<Fr_t>& u, vector<Polynomial>& proof)
+{
+    vector<Fr_t> u_copy(u);
+    return zkip_impl(claim, a, b, u_copy, u_copy.size(), proof);
 }
 
 KERNEL void zkip_stacked_poly_kernel(GLOBAL Fr_t *a, GLOBAL Fr_t *b, GLOBAL Fr_t *out0, GLOBAL Fr_t *out1, GLOBAL Fr_t *out2, uint N_in, uint N_out, uint D)
@@ -212,21 +226,27 @@ Polynomial zkip_stacked_step_poly(const FrTensor& A, const FrTensor& B, const ve
     
 }
 
-Fr_t zkip_stacked(const Fr_t& claim, const FrTensor& A, const FrTensor& B, const vector<Fr_t>& uN, const vector<Fr_t>& uD, const vector<Fr_t> vN, uint N, uint D, vector<Polynomial>& proof)
+static Fr_t zkip_stacked_impl(const Fr_t& claim, const FrTensor& A, const FrTensor& B, const vector<Fr_t>& uN, vector<Fr_t>& uD, vector<Fr_t>& vN, size_t nv, uint N, uint D, vector<Polynomial>& proof)
 {
     if (!uN.size()) return zkip(claim, A, B, uD, proof);
     auto p = zkip_stacked_step_poly(A, B, uN, N, D);
     proof.push_back(p);
     auto q = Polynomial::eq(uN.back()) * p;
     if (claim != q(TEMP_ZERO) + q(TEMP_ONE)) throw std::runtime_error("claim != q(0) + q(1)");
+    const Fr_t c = fs_round_challenge("zkip_stacked/round", p, vN[nv-1]);
+    vN[nv-1] = c;
     uint N_out = (1 << ceilLog2(N)) >> 1;
     uint size_out = N_out * D;
     FrTensor new_A(size_out), new_B(size_out);
-    zkip_stacked_reduce_kernel<<<(size_out+FrNumThread-1)/FrNumThread,FrNumThread>>>(A.gpu_data, B.gpu_data, new_A.gpu_data, new_B.gpu_data, vN.back(), N, N_out, D);
+    zkip_stacked_reduce_kernel<<<(size_out+FrNumThread-1)/FrNumThread,FrNumThread>>>(A.gpu_data, B.gpu_data, new_A.gpu_data, new_B.gpu_data, c, N, N_out, D);
     cudaDeviceSynchronize();
-    // cout << new_A(size_out - 1) << endl;
-    // cout << new_B(size_out - 1) << endl;
-    return zkip_stacked(p(vN.back()), new_A, new_B, {uN.begin(), uN.end()-1}, uD, {vN.begin(), vN.end()-1}, N_out, D, proof);
+    return zkip_stacked_impl(p(c), new_A, new_B, {uN.begin(), uN.end()-1}, uD, vN, nv - 1, N_out, D, proof);
+}
+
+Fr_t zkip_stacked(const Fr_t& claim, const FrTensor& A, const FrTensor& B, const vector<Fr_t>& uN, vector<Fr_t>& uD, vector<Fr_t>& vN, uint N, uint D, vector<Polynomial>& proof)
+{
+    if (vN.size() != uN.size()) throw std::runtime_error("zkip_stacked: vN.size() != uN.size()");
+    return zkip_stacked_impl(claim, A, B, uN, uD, vN, vN.size(), N, D, proof);
 }
 
 // FrTensor catTensors(const vector<FrTensor>& vec){
@@ -303,7 +323,10 @@ void zkFCStacked::prove(const vector<Fr_t>& u_num, const vector<Fr_t>& v_num, co
     auto X_reduced = X.partial_me(u_batch, batchSize, inputSize);
     auto W_reduced = W.partial_me(u_output, outputSize, 1); // Y_reduced: num * inputSize
 
-    auto final_claim = zkip_stacked(claim, X_reduced, W_reduced, u_num, u_input, v_num, num, inputSize, proof);
-    auto opening = X.multi_dim_me({v_num, u_batch, u_input}, {num, batchSize, inputSize}) * W.multi_dim_me({v_num, u_input, u_output}, {num, inputSize, outputSize});
+    // The round challenges are drawn inside the sumcheck; the opening point
+    // below is the point the sumcheck actually ends at.
+    vector<Fr_t> u_input_pt(u_input), v_num_pt(v_num);
+    auto final_claim = zkip_stacked(claim, X_reduced, W_reduced, u_num, u_input_pt, v_num_pt, num, inputSize, proof);
+    auto opening = X.multi_dim_me({v_num_pt, u_batch, u_input_pt}, {num, batchSize, inputSize}) * W.multi_dim_me({v_num_pt, u_input_pt, u_output}, {num, inputSize, outputSize});
     if (final_claim != opening) throw std::runtime_error("final claim != opening");
 }

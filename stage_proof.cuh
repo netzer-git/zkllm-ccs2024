@@ -90,6 +90,11 @@ inline bool read_lenprefixed(std::ifstream& f, std::vector<uint8_t>& out) {
 inline std::vector<G1Jacobian_t>
 absorb_input_commitment_if_exists(const std::string& input_fn)
 {
+    // ZKLLM_ABL=lowerbound: the paper assembles one proof by reducing claims
+    // from the output back to the prompt and the weights (zkLLM Section 6.2),
+    // which needs no commitments to intermediate activations. The cost
+    // measurement therefore skips the per-stage chain.
+    if (zkllm_abl("lowerbound")) return {};
     const std::string com_fn = input_fn + ".com";
     std::ifstream f(com_fn, std::ios::binary | std::ios::ate);
     if (!f) {
@@ -172,6 +177,11 @@ commit_output_preferring_env(const Commitment& fallback_gen,
                              const FrTensor& Y,
                              const std::string& output_fn)
 {
+    // ZKLLM_ABL=lowerbound: the paper assembles one proof by reducing claims
+    // from the output back to the prompt and the weights (zkLLM Section 6.2),
+    // which needs no commitments to intermediate activations. The cost
+    // measurement therefore skips the per-stage chain.
+    if (zkllm_abl("lowerbound")) return {};
     const char* env = std::getenv("ZKLLM_ACTIVATION_GEN");
     if (env && *env) {
         std::ifstream probe(env, std::ios::binary);
@@ -196,6 +206,7 @@ inline void write_stage_proof(const std::string& output_fn,
                               const std::vector<G1Jacobian_t>& input_com,
                               const std::vector<G1Jacobian_t>& output_com)
 {
+    if (zkllm_abl("lowerbound")) return;   // see absorb_input_commitment_if_exists
     const std::string path = output_fn + ".proof";
     std::ofstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("stage_proof: cannot open " + path);

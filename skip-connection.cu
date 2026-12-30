@@ -115,6 +115,15 @@ int main(int argc, char *argv[])
     FrTensor _delta(x.size, _delta_h.data());
     FrTensor z_eff = z + _delta;
 
+    // ZKLLM_ABL=lowerbound: under the paper's claim-reduction assembly a
+    // residual addition reduces a claim on z to claims on x and y at the same
+    // point, with no commitment or opening. Produce the output only.
+    if (zkllm_abl("lowerbound")) {
+        z_eff.save_int(output_fn);
+        std::cout << "skip-connection (lowerbound accounting): output only" << std::endl;
+        return 0;
+    }
+
     Commitment gen(generator_fn);
     if (x.size % gen.size != 0)
         throw std::runtime_error("skip-connection: tensor size " +

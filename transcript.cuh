@@ -273,6 +273,9 @@ inline void fs_absorb_fr    (const char* label, const Fr_t& x)                 {
 inline void fs_absorb_fr_vec(const char* label, const std::vector<Fr_t>& v)    { fs_transcript().absorb_fr_vec(label, v); }
 inline void fs_absorb_g1    (const char* label, const G1Affine_t& p)           { fs_transcript().absorb_g1(label, p); }
 inline void fs_absorb_g1_vec(const char* label, const std::vector<G1Affine_t>& v) { fs_transcript().absorb_g1_vec(label, v); }
-inline void fs_absorb_bytes (const char* label, const void* data, size_t len)  { fs_transcript().absorb(label, data, len); }
+#include <cstdlib>
+#include <cstring>
+inline bool zkllm_abl(const char* f) { static const char* e = std::getenv("ZKLLM_ABL"); return e && std::strstr(e, f); }
+inline void fs_absorb_bytes (const char* label, const void* data, size_t len)  { if (zkllm_abl("nofs")) return; fs_transcript().absorb(label, data, len); }
 
 #endif // TRANSCRIPT_CUH

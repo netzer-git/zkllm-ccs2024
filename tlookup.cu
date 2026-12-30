@@ -1,18 +1,47 @@
 #include "tlookup.cuh"
 #include "proof.cuh"
 #include "transcript.cuh"
+#include <cstdio>
+#include <cstring>
 
 // Commit a tensor with `gen`, absorb the resulting commitment into the FS
 // transcript under `label`, and return the host-resident commitment bytes.
 // If the tensor is smaller than gen.size, zero-pad it up to the next multiple
 // so commit_int's divisibility requirement (tensor.size % gen.size == 0) holds.
+// full_scalar selects Commitment::commit (all 256 bits of each scalar) instead
+// of commit_int, which reads only a signed 32-bit value and maps any larger
+// field element to 0. Tensors of arbitrary field elements (A = 1/(S+beta))
+// must use full_scalar; small-integer tensors (S, m) may use commit_int.
+// Diagnostic (ZKLLM_CHECK_COMMIT set, not used in timed runs): for a
+// full-scalar commitment, report whether the commitment, and the commit_int
+// commitment the earlier fork used, equal the commitment to the all-zero tensor.
+static void check_commit_against_zero(const char* label, const Commitment& gen, const FrTensor& t)
+{
+    FrTensor zero(t.size);
+    cudaMemset(zero.gpu_data, 0, t.size * sizeof(Fr_t));
+    auto same = [](const G1TensorJacobian& a, const G1TensorJacobian& b) {
+        std::vector<G1Jacobian_t> ha(a.size), hb(b.size);
+        cudaMemcpy(ha.data(), a.gpu_data, a.size * sizeof(G1Jacobian_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(hb.data(), b.gpu_data, b.size * sizeof(G1Jacobian_t), cudaMemcpyDeviceToHost);
+        return ha.size() == hb.size() && std::memcmp(ha.data(), hb.data(), ha.size() * sizeof(G1Jacobian_t)) == 0;
+    };
+    const bool int_zero  = same(gen.commit_int(t), gen.commit_int(zero));
+    const bool full_zero = same(gen.commit(t), gen.commit(zero));
+    fprintf(stderr, "[check-commit] %s size=%u commit_int==commit_int(0): %d  commit==commit(0): %d\n",
+            label, t.size, int_zero ? 1 : 0, full_zero ? 1 : 0);
+}
+
 static void commit_and_absorb(const char* label,
                               const Commitment& gen,
-                              const FrTensor& tensor)
+                              const FrTensor& tensor,
+                              bool full_scalar = false)
 {
+    if (zkllm_abl("notlcommit")) return;
+    if (full_scalar && std::getenv("ZKLLM_CHECK_COMMIT") && tensor.size % gen.size == 0)
+        check_commit_against_zero(label, gen, tensor);
     if (tensor.size % gen.size == 0) {
         // Fast path: no padding needed.
-        G1TensorJacobian com = gen.commit_int(tensor);
+        G1TensorJacobian com = full_scalar ? gen.commit(tensor) : gen.commit_int(tensor);
         std::vector<G1Jacobian_t> host(com.size);
         cudaMemcpy(host.data(), com.gpu_data,
                    com.size * sizeof(G1Jacobian_t), cudaMemcpyDeviceToHost);
@@ -25,17 +54,26 @@ static void commit_and_absorb(const char* label,
     cudaMemset(padded.gpu_data, 0, target * sizeof(Fr_t));
     cudaMemcpy(padded.gpu_data, tensor.gpu_data,
                tensor.size * sizeof(Fr_t), cudaMemcpyDeviceToDevice);
-    G1TensorJacobian com = gen.commit_int(padded);
+    G1TensorJacobian com = full_scalar ? gen.commit(padded) : gen.commit_int(padded);
     std::vector<G1Jacobian_t> host(com.size);
     cudaMemcpy(host.data(), com.gpu_data,
                com.size * sizeof(G1Jacobian_t), cudaMemcpyDeviceToHost);
     fs_absorb_bytes(label, host.data(), host.size() * sizeof(G1Jacobian_t));
 }
 
-// Protocol 1, Line 2: Commit(T; 0) — table committed with zero randomness.
+// Protocol 1, Line 2 commits T with zero randomness once, at setup. T is public
+// and fixed, so the verifier evaluates its multilinear extension directly and
+// no per-proof commitment is needed. Kept as a no-op for existing call sites.
 void tLookupRange::commit_table(const Commitment& gen)
 {
-    commit_and_absorb("tlookup/table", gen, table);
+    (void)gen;
+}
+
+void tLookup::commit_witness(const FrTensor& S, const FrTensor& m, const Commitment& gen)
+{
+    commit_and_absorb("tlookup/S", gen, S);
+    commit_and_absorb("tlookup/m", gen, m);
+    witness_committed = true;
 }
 
 // Some utils
@@ -323,15 +361,16 @@ Fr_t tLookup_phase2(const Fr_t& claim, const FrTensor& A, const FrTensor& S, con
     FrTensor new_A(A.size >> 1), new_S(S.size >> 1), new_B(B.size >> 1), new_T(T.size >> 1), new_m(m.size >> 1);
 
     if (claim != p({0, 0, 0, 0, 0, 0, 0, 0}) + p({1, 0, 0, 0, 0, 0, 0, 0})) throw std::runtime_error("tLookup_phase2: claim != p(0) + p(1)");
+    const Fr_t c = fs_round_challenge("tlookup/phase2/round", p, v2.back());
 
     tLookup_phase2_reduce_kernel<<<((A.size >> 1)+FrNumThread-1)/FrNumThread,FrNumThread>>>(
         A.gpu_data, S.gpu_data, B.gpu_data, T.gpu_data, m.gpu_data,
         new_A.gpu_data, new_S.gpu_data, new_B.gpu_data, new_T.gpu_data, new_m.gpu_data,
-        v2.back(), A.size >> 1
+        c, A.size >> 1
     );
     cudaDeviceSynchronize();
 
-    return tLookup_phase2(p(v2.back()), new_A, new_S, new_B, new_T, new_m, alpha_ * Polynomial::eq(u.back(), v2.back()), beta, inv_size_ratio, alpha_sq * Polynomial::eq(u.back(), v2.back()), {u.begin(), u.end() - 1}, {v2.begin(), v2.end() - 1});
+    return tLookup_phase2(p(c), new_A, new_S, new_B, new_T, new_m, alpha_ * Polynomial::eq(u.back(), c), beta, inv_size_ratio, alpha_sq * Polynomial::eq(u.back(), c), {u.begin(), u.end() - 1}, {v2.begin(), v2.end() - 1});
 }
 
 Fr_t tLookup_phase1(const Fr_t& claim, const FrTensor& A, const FrTensor& S, const FrTensor& B, const FrTensor& T, const FrTensor& m,
@@ -347,12 +386,13 @@ Fr_t tLookup_phase1(const Fr_t& claim, const FrTensor& A, const FrTensor& S, con
         FrTensor new_A(A.size >> 1), new_S(S.size >> 1);
         
         if (claim != p({0, 0, 0, 0, 0, 0, 0, 0}) + p({1, 0, 0, 0, 0, 0, 0, 0})) throw std::runtime_error("tLookup_phase1: claim != p(0) + p(1)");
+        const Fr_t c = fs_round_challenge("tlookup/phase1/round", p, v1.back());
         
         tLookup_phase1_reduce_kernel<<<(A.size+FrNumThread-1)/FrNumThread,FrNumThread>>>(
-            A.gpu_data, S.gpu_data, new_A.gpu_data, new_S.gpu_data, v1.back(), A.size >> 1
+            A.gpu_data, S.gpu_data, new_A.gpu_data, new_S.gpu_data, c, A.size >> 1
         );
         cudaDeviceSynchronize();
-        return tLookup_phase1(p(v1.back()), new_A, new_S, B, T, m, alpha * Polynomial::eq(u.back(), v1.back()), beta, C * TWO_INV, inv_size_ratio, alpha_sq, {u.begin(), u.end() - 1}, {v1.begin(), v1.end() - 1}, v2);
+        return tLookup_phase1(p(c), new_A, new_S, B, T, m, alpha * Polynomial::eq(u.back(), c), beta, C * TWO_INV, inv_size_ratio, alpha_sq, {u.begin(), u.end() - 1}, {v1.begin(), v1.end() - 1}, v2);
     }
 }
 
@@ -373,8 +413,11 @@ Fr_t tLookup::prove(const FrTensor& S, const FrTensor& m, const Fr_t& alpha, con
 
     // Protocol 1: commit S and m, then derive β from the transcript.
     // This ensures commit-before-challenge ordering per Theorem 7.3.
-    commit_and_absorb("tlookup/S", gen, S);
-    commit_and_absorb("tlookup/m", gen, m);
+    if (!witness_committed) {
+        commit_and_absorb("tlookup/S", gen, S);
+        commit_and_absorb("tlookup/m", gen, m);
+    }
+    witness_committed = false;
 
     // Draw the actual challenge AFTER S/m are in the transcript.
     // The caller-provided beta is intentionally ignored.
@@ -398,25 +441,34 @@ Fr_t tLookup::prove(const FrTensor& S, const FrTensor& m, const Fr_t& alpha, con
     );
     cudaDeviceSynchronize();
 
-    commit_and_absorb("tlookup/A", gen, A);
-    commit_and_absorb("tlookup/B", gen, B);
+    // Protocol 1, Line 12. A holds arbitrary field elements, so it is committed
+    // with full scalars. B = 1/(T+beta) is determined by the public table and
+    // beta, so the verifier evaluates its multilinear extension itself and B
+    // is not committed.
+    commit_and_absorb("tlookup/A", gen, A, /*full_scalar=*/true);
 
     if (u.size() != ceilLog2(D)) throw std::runtime_error("u.size() != ceilLog2(D)");
     if (v.size() != ceilLog2(D)) throw std::runtime_error("v.size() != ceilLog2(D)");
 
+    // alpha and the sumcheck point u are drawn after A is committed; the
+    // caller's values are ignored, like beta. The round challenges v are drawn
+    // per round inside the sumcheck; v only fixes the round count here.
+    const Fr_t alpha_f = zkllm_abl("nofs") ? alpha : fs_challenge_fr("tlookup/alpha");
+    const vector<Fr_t> u_f = zkllm_abl("nofs") ? u : fs_challenge_vec("tlookup/u", ceilLog2(D));
+
     vector<Fr_t> v1 = {v.begin(), v.begin() + ceilLog2(D / N)};
     vector<Fr_t> v2 = {v.begin() + ceilLog2(D / N), v.end()};
 
-    Fr_t C = alpha * alpha - (B * m).sum();
+    Fr_t C = alpha_f * alpha_f - (B * m).sum();
     
-    Fr_t alpha_sq = alpha * alpha;
-    Fr_t claim = alpha + alpha_sq;
+    Fr_t alpha_sq = alpha_f * alpha_f;
+    Fr_t claim = alpha_f + alpha_sq;
     Fr_t N_Fr = {N, 0, 0, 0, 0, 0, 0, 0};
     Fr_t D_Fr = {D, 0, 0, 0, 0, 0, 0, 0};
 
     return tLookup_phase1(claim, A, S, B, table, m, 
-        alpha, beta_actual, C, N_Fr / D_Fr, alpha_sq, 
-        u, v1, v2);
+        alpha_f, beta_actual, C, N_Fr / D_Fr, alpha_sq, 
+        u_f, v1, v2);
 } 
 
 KERNEL void tlookuprange_init_kernel(Fr_t* table_ptr, int low, uint len, uint table_size)
@@ -541,6 +593,30 @@ KERNEL void tlookuprange_pad_m(Fr_t* m_ptr, uint index_padded, uint num_added)
         m_ptr[index_padded] = blstrs__scalar__Scalar_add(m_ptr[index_padded], {num_added, 0, 0, 0, 0, 0, 0, 0});
 }
 
+void tLookupRangeMapping::commit_witness(const FrTensor& S_in, const FrTensor& S_out, const FrTensor& m, const Commitment& gen)
+{
+    const uint D = S_in.size;
+    if (D != 1 << ceilLog2(D))
+    {
+        // Same padding as prove(), so the commitments are to the tensors it proves.
+        auto S_in_ = S_in.pad({D}, table(0));
+        auto S_out_ = S_out.pad({D}, mapped_vals(0));
+        FrTensor m_(m);
+        tlookuprange_pad_m<<<1,1>>>(m_.gpu_data, 0, (1 << ceilLog2(D)) - D);
+        cudaDeviceSynchronize();
+        commit_and_absorb("tlookup_rm/S_in",  gen, S_in_);
+        commit_and_absorb("tlookup_rm/S_out", gen, S_out_);
+        commit_and_absorb("tlookup_rm/m",     gen, m_);
+    }
+    else
+    {
+        commit_and_absorb("tlookup_rm/S_in",  gen, S_in);
+        commit_and_absorb("tlookup_rm/S_out", gen, S_out);
+        commit_and_absorb("tlookup_rm/m",     gen, m);
+    }
+    witness_committed = true;
+}
+
 Fr_t tLookupRangeMapping::prove(const FrTensor& S_in, const FrTensor& S_out, const FrTensor& m, 
         const Fr_t& r, const Fr_t& alpha, const Fr_t& beta, 
         const vector<Fr_t>& u, const vector<Fr_t>& v, vector<Polynomial>& proof,
@@ -565,18 +641,22 @@ Fr_t tLookupRangeMapping::prove(const FrTensor& S_in, const FrTensor& S_out, con
     }
 
     // Commit S_in, S_out, m before the challenge-dependent computation.
-    commit_and_absorb("tlookup_rm/S_in",  gen, S_in);
-    commit_and_absorb("tlookup_rm/S_out", gen, S_out);
-    commit_and_absorb("tlookup_rm/m",     gen, m);
+    if (!witness_committed) {
+        commit_and_absorb("tlookup_rm/S_in",  gen, S_in);
+        commit_and_absorb("tlookup_rm/S_out", gen, S_out);
+        commit_and_absorb("tlookup_rm/m",     gen, m);
+    }
+    witness_committed = false;
 
-    // Draw the actual challenge AFTER S/m are in the transcript.
-    // The caller-provided beta is intentionally ignored.
+    // Draw r and beta AFTER S_in/S_out/m are in the transcript.
+    // The caller-provided r and beta are intentionally ignored.
+    const Fr_t r_actual = zkllm_abl("nofs") ? r : fs_challenge_fr("tlookup_rm/r");
     auto internal_challenges = fs_challenge_vec("tlookup_rm/beta", 1);
     Fr_t beta_actual = internal_challenges[0];
 
     FrTensor A(D), B(N);
-    auto S_com = S_in + S_out * r;
-    auto T_com = table + mapped_vals * r;
+    auto S_com = S_in + S_out * r_actual;
+    auto T_com = table + mapped_vals * r_actual;
     tlookup_inv_kernel<<<(D+FrNumThread-1)/FrNumThread,FrNumThread>>>(
         S_com.gpu_data,
         beta_actual,
@@ -593,24 +673,27 @@ Fr_t tLookupRangeMapping::prove(const FrTensor& S_in, const FrTensor& S_out, con
     );
     cudaDeviceSynchronize();
 
-    // Commit A and B after β (they depend on the challenge).
-    commit_and_absorb("tlookup_rm/A", gen, A);
-    commit_and_absorb("tlookup_rm/B", gen, B);
+    // Commit A after beta with full scalars; B is computable by the verifier
+    // from the public T, mapped values, r and beta, so it is not committed.
+    commit_and_absorb("tlookup_rm/A", gen, A, /*full_scalar=*/true);
 
     if (u.size() != ceilLog2(D)) throw std::runtime_error("u.size() != ceilLog2(D)");
     if (v.size() != ceilLog2(D)) throw std::runtime_error("v.size() != ceilLog2(D)");
 
+    const Fr_t alpha_f = zkllm_abl("nofs") ? alpha : fs_challenge_fr("tlookup_rm/alpha");
+    const vector<Fr_t> u_f = zkllm_abl("nofs") ? u : fs_challenge_vec("tlookup_rm/u", ceilLog2(D));
+
     vector<Fr_t> v1 = {v.begin(), v.begin() + ceilLog2(D / N)};
     vector<Fr_t> v2 = {v.begin() + ceilLog2(D / N), v.end()};
 
-    Fr_t C = alpha * alpha - (B * m).sum();
+    Fr_t C = alpha_f * alpha_f - (B * m).sum();
     
-    Fr_t alpha_sq = alpha * alpha;
-    Fr_t claim = alpha + alpha_sq;
+    Fr_t alpha_sq = alpha_f * alpha_f;
+    Fr_t claim = alpha_f + alpha_sq;
     Fr_t N_Fr = {N, 0, 0, 0, 0, 0, 0, 0};
     Fr_t D_Fr = {D, 0, 0, 0, 0, 0, 0, 0};
 
     return tLookup_phase1(claim, A, S_com, B, T_com, m, 
-        alpha, beta, C, N_Fr / D_Fr, alpha_sq, 
-        u, v1, v2);
+        alpha_f, beta_actual, C, N_Fr / D_Fr, alpha_sq, 
+        u_f, v1, v2);
 }

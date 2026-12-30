@@ -60,9 +60,15 @@ class zkFCStacked {
 // TODO: move this to somewhere else
 // KERNEL void float_to_Fr_kernel(float* fs, Fr_t* frs, uint fs_num_window, uint frs_num_window, uint fs_window_size, uint frs_window_size);
 
+// Inner-product sumcheck. Each round challenge is drawn from the transcript
+// after the round polynomial is absorbed, and written back into u, so on return
+// u holds the point the final claim refers to. The const overload works on a
+// copy (for callers that do not use the point afterwards).
+Fr_t zkip(const Fr_t& claim, const FrTensor& a, const FrTensor& b, vector<Fr_t>& u, vector<Polynomial>& proof);
 Fr_t zkip(const Fr_t& claim, const FrTensor& a, const FrTensor& b, const vector<Fr_t>& u, vector<Polynomial>& proof);
 
-Fr_t zkip_stacked(const Fr_t& claim, const FrTensor& A, const FrTensor& B, const vector<Fr_t>& uN, const vector<Fr_t>& uD, const vector<Fr_t> vN, uint N, uint D, vector<Polynomial>& proof);
+// Same convention: the round challenges in vN and uD are drawn per round and written back.
+Fr_t zkip_stacked(const Fr_t& claim, const FrTensor& A, const FrTensor& B, const vector<Fr_t>& uN, vector<Fr_t>& uD, vector<Fr_t>& vN, uint N, uint D, vector<Polynomial>& proof);
 
 
 #endif  // ZKFC_CUH

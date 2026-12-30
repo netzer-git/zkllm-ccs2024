@@ -1,4 +1,5 @@
 #include "polynomial.cuh"
+#include "transcript.cuh"
 
 //kernel for operator+
 __global__ void addKernel(const Fr_t* a, const Fr_t* b, Fr_t* c)
@@ -372,3 +373,20 @@ Fr_t Polynomial::eq(const Fr_t& u, const Fr_t& v)
 }
 
 // dummy
+
+Fr_t fs_round_challenge_vals(const char* label, const vector<Fr_t>& msg, const Fr_t& fallback)
+{
+    if (zkllm_abl("nofs")) return fallback;
+    fs_absorb_fr_vec(label, msg);
+    return fs_challenge_fr(label);
+}
+
+Fr_t fs_round_challenge(const char* label, const Polynomial& p, const Fr_t& fallback)
+{
+    Polynomial q(p);
+    int deg = q.getDegree();
+    if (deg < 1) deg = 1;
+    vector<Fr_t> msg;
+    for (int i = 0; i <= deg; ++i) msg.push_back(q(Fr_t({static_cast<uint>(i), 0, 0, 0, 0, 0, 0, 0})));
+    return fs_round_challenge_vals(label, msg, fallback);
+}

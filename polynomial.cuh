@@ -49,4 +49,11 @@ private:
 // Polynomial eq(const Fr_t& u);
 // Fr_t eq(const Fr_t& u, const Fr_t& v);
 
+// Fiat-Shamir for one sumcheck round: absorb the prover's round message, then
+// draw the round challenge from the transcript, so the challenge is fixed only
+// after the message it binds. The message of a round polynomial is its values
+// at 0..max(deg,1). With ZKLLM_ABL=nofs the pre-drawn fallback is returned.
+Fr_t fs_round_challenge(const char* label, const Polynomial& p, const Fr_t& fallback);
+Fr_t fs_round_challenge_vals(const char* label, const vector<Fr_t>& msg, const Fr_t& fallback);
+
 #endif

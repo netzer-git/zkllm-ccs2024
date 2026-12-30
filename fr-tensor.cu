@@ -42,10 +42,12 @@ void fs_transcript_init(const std::string& stage_tag) {
 }
 
 vector<Fr_t> fs_challenge_vec(const char* label, uint len) {
+    if (zkllm_abl("nofs")) return random_vec(len);
     return fs_transcript().challenge_vec(label, len);
 }
 
 Fr_t fs_challenge_fr(const char* label) {
+    if (zkllm_abl("nofs")) return random_vec(1)[0];
     return fs_transcript().challenge_fr(label);
 }
 

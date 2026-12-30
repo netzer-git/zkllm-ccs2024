@@ -40,14 +40,14 @@ void Fr_ip_sc(const FrTensor& a, const FrTensor& b, vector<Fr_t>::const_iterator
     FrTensor out0(out_size), out1(out_size), out2(out_size);
     Fr_ip_sc_step<<<(out_size+FrNumThread-1)/FrNumThread,FrNumThread>>>(a.gpu_data, b.gpu_data, out0.gpu_data, out1.gpu_data, out2.gpu_data, in_size, out_size);
     cudaDeviceSynchronize();
-    proof.push_back(out0.sum());
-    proof.push_back(out1.sum());
-    proof.push_back(out2.sum());
+    const vector<Fr_t> msg = {out0.sum(), out1.sum(), out2.sum()};
+    proof.insert(proof.end(), msg.begin(), msg.end());
+    const Fr_t c = fs_round_challenge_vals("ip_sc/round", msg, *begin);
 
     FrTensor a_new(out_size), b_new(out_size);
-    Fr_me_step<<<(out_size+FrNumThread-1)/FrNumThread,FrNumThread>>>(a.gpu_data, a_new.gpu_data, *begin, in_size, out_size);
+    Fr_me_step<<<(out_size+FrNumThread-1)/FrNumThread,FrNumThread>>>(a.gpu_data, a_new.gpu_data, c, in_size, out_size);
     cudaDeviceSynchronize();
-    Fr_me_step<<<(out_size+FrNumThread-1)/FrNumThread,FrNumThread>>>(b.gpu_data, b_new.gpu_data, *begin, in_size, out_size);
+    Fr_me_step<<<(out_size+FrNumThread-1)/FrNumThread,FrNumThread>>>(b.gpu_data, b_new.gpu_data, c, in_size, out_size);
     cudaDeviceSynchronize();
     Fr_ip_sc(a_new, b_new, begin + 1, end, proof);
 }
@@ -81,14 +81,14 @@ void Fr_hp_sc(const FrTensor& a, const FrTensor& b, vector<Fr_t>::const_iterator
     cudaDeviceSynchronize();
     vector<Fr_t> u_(u_begin + 1, u_end);
     //std::cout << u_.size() << "\t" << out0.size << "\t" << out1.size << "\t" << out2.size << std::endl;
-    proof.push_back(out0(u_));
-    proof.push_back(out1(u_));
-    proof.push_back(out2(u_));
+    const vector<Fr_t> msg = {out0(u_), out1(u_), out2(u_)};
+    proof.insert(proof.end(), msg.begin(), msg.end());
+    const Fr_t c = fs_round_challenge_vals("hp_sc/round", msg, *v_begin);
 
     FrTensor a_new(out_size), b_new(out_size);
-    Fr_me_step<<<(out_size+FrNumThread-1)/FrNumThread,FrNumThread>>>(a.gpu_data, a_new.gpu_data, *v_begin, in_size, out_size);
+    Fr_me_step<<<(out_size+FrNumThread-1)/FrNumThread,FrNumThread>>>(a.gpu_data, a_new.gpu_data, c, in_size, out_size);
     cudaDeviceSynchronize();
-    Fr_me_step<<<(out_size+FrNumThread-1)/FrNumThread,FrNumThread>>>(b.gpu_data, b_new.gpu_data, *v_begin, in_size, out_size);
+    Fr_me_step<<<(out_size+FrNumThread-1)/FrNumThread,FrNumThread>>>(b.gpu_data, b_new.gpu_data, c, in_size, out_size);
     cudaDeviceSynchronize();
     Fr_hp_sc(a_new, b_new, u_begin + 1, u_end, v_begin + 1, v_end, proof);
 }
@@ -227,12 +227,13 @@ Fr_t multi_hadamard_sumchecks(const Fr_t& claim, const vector<FrTensor>& Xs, con
 
     if (claim != p({0, 0, 0, 0, 0, 0, 0, 0}) + p({1, 0, 0, 0, 0, 0, 0, 0})) throw std::runtime_error("multi_hadamard_sumchecks: claim != p(0) + p(1)");
 
-    auto new_claim = proof.back()(v.back());
+    const Fr_t c = fs_round_challenge("multi_hadamard/round", proof.back(), v.back());
+    auto new_claim = proof.back()(c);
     vector<FrTensor> new_Xs;
     for (auto& X: Xs)
     {
         FrTensor new_X(N_out);
-        hadamard_reduce_kernel<<<(N_out+FrNumThread-1)/FrNumThread,FrNumThread>>>(X.gpu_data, v.back(), new_X.gpu_data, N_out);
+        hadamard_reduce_kernel<<<(N_out+FrNumThread-1)/FrNumThread,FrNumThread>>>(X.gpu_data, c, new_X.gpu_data, N_out);
         cudaDeviceSynchronize();
         new_Xs.push_back(new_X);
     }

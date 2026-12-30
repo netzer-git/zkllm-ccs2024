@@ -21,6 +21,18 @@ class zkSoftmax {
     // Must be called before any segment challenge is drawn.
     void commit_tables(const Commitment& gen);
 
+    // Commit the auxiliary tensors of zkAttn (paper Section 5): the input,
+    // output and multiplicities of every segment lookup, and the row-wise
+    // normalization constants (shift). Call before any softmax challenge is
+    // drawn; the segment lookups' prove() then reuses these commitments.
+    // Y is the softmax output; its row sums are range-checked against
+    // [theta - E, theta + E] (paper Protocol 2, Lines 11, 21-22 and 34-36).
+    void commit_witness(const FrTensor& Y, const vector<FrTensor>& X_segments, const vector<FrTensor>& Y_segments,
+        const vector<FrTensor>& m_segments, const FrTensor& shift, const Commitment& gen);
+
+    // Row-sum tolerance E derived from the rounding analysis (see zksoftmax.cu).
+    long rowsum_tolerance() const { return E_rs; }
+
     protected:
     const vector<uint> bs;
     // const vector<unsigned long> Bs; // length of each segment, and its cumulative prod
@@ -32,6 +44,18 @@ class zkSoftmax {
     
     vector<tLookupRange> least_significant_segments; // the lookup table for the least significant segments
     vector<tLookupRangeMapping> other_segments; // the lookup table for other segments
+
+    // Row-sum normalization check. Each row sum s_i of Y must satisfy
+    // theta - E_rs <= s_i <= theta + E_rs. The prover commits the base-2^11
+    // digits of s_i - (theta - E_rs) and of (theta + E_rs) - s_i (three digits
+    // each, so each difference lies in [0, 2^33)) and range-checks them with one
+    // tlookup; the two differences sum to 2 E_rs, so both lie in [0, 2 E_rs].
+    long E_rs;
+    tLookupRange rs_range;
+    vector<FrTensor> rs_store;   // [0] digit tensor, [1] its multiplicities
+    bool rs_ready = false;
+    void rowsum_commit(const FrTensor& Y, const Commitment& gen);
+    void rowsum_prove(const FrTensor& Y, const vector<FrTensor>& Y_segments, vector<Polynomial>& proof, const Commitment& gen);
 };
 
 class zkAttn : public zkSoftmax {

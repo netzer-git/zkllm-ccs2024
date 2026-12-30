@@ -46,17 +46,18 @@ vector<Claim> Rescaling::prove(const FrTensor& X, const FrTensor& X_, const Comm
         throw std::runtime_error("Error: the size of X and X_ should be the same.");
     }
 
-    // Commit the remainder lookup table before any challenge is drawn
-    tl_rem.commit_table(gen);
+    // The remainder table is public (see tLookupRange::commit_table), so it is
+    // not committed per proof. The remainder and its multiplicities are
+    // committed before any challenge of this rescaling is drawn.
+    auto rem = rem_tensor_ptr -> pad({rem_tensor_ptr -> size});
+    auto m = tl_rem.prep(rem);
+    tl_rem.commit_witness(rem, m, gen);
 
     auto u = fs_challenge_vec("rescaling/u", ceilLog2(X.size));
     auto v = fs_challenge_vec("rescaling/v", ceilLog2(X.size));
 
     auto rand_temp = fs_challenge_vec("rescaling/rand_temp", 2);
     vector<Polynomial> proof;
-
-    auto rem = rem_tensor_ptr -> pad({rem_tensor_ptr -> size});
-    auto m = tl_rem.prep(rem);
 
     // cout << X << endl;
     // cout << X_ << endl;

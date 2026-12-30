@@ -22,6 +22,15 @@ class tLookup
     Fr_t prove(const FrTensor& S, const FrTensor& m, const Fr_t& alpha, const Fr_t& beta,
      const vector<Fr_t>& u, const vector<Fr_t>& v, vector<Polynomial>& proof,
      const Commitment& gen);
+
+    // Commit S and m (Protocol 1, Lines 6-7) and absorb the commitments now,
+    // so that a caller can draw challenges that must come after them. The next
+    // prove() then does not commit S and m again. S must already have the
+    // power-of-two length prove() expects.
+    void commit_witness(const FrTensor& S, const FrTensor& m, const Commitment& gen);
+
+    protected:
+    bool witness_committed = false;
 };
 
 class tLookupRange: public tLookup
@@ -57,6 +66,9 @@ class tLookupRangeMapping: public tLookupRange
         const Fr_t& r, const Fr_t& alpha, const Fr_t& beta,
         const vector<Fr_t>& u, const vector<Fr_t>& v, vector<Polynomial>& proof,
         const Commitment& gen);
+
+    // Commit S_in, S_out and m now (with the same padding prove() applies).
+    void commit_witness(const FrTensor& S_in, const FrTensor& S_out, const FrTensor& m, const Commitment& gen);
 };
 
 #endif

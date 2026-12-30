@@ -44,67 +44,74 @@ int main(int argc, char *argv[])
     FrTensor X = FrTensor::from_int_bin(input_file_name);
     FrTensor rms_inv_temp = FrTensor::from_int_bin("rms_inv_temp.bin");
 
-    // Absorb rms_inv_temp as a witness so FS challenges bind to it.
-    {
-        std::vector<Fr_t> host_rms_inv(rms_inv_temp.size);
-        cudaMemcpy(host_rms_inv.data(), rms_inv_temp.gpu_data,
-                   rms_inv_temp.size * sizeof(Fr_t), cudaMemcpyDeviceToHost);
-        fs_absorb_bytes("rmsnorm/rms_inv_temp_witness",
-                        host_rms_inv.data(),
-                        host_rms_inv.size() * sizeof(Fr_t));
-    }
-
-    // Prove rms_inv_sq = rms_inv_temp ⊙ rms_inv_temp via Hadamard sumcheck.
-    FrTensor rms_inv_sq = rms_inv_temp * rms_inv_temp;
-    {
-        std::vector<Fr_t> host_rms_inv_sq(rms_inv_sq.size);
-        cudaMemcpy(host_rms_inv_sq.data(), rms_inv_sq.gpu_data,
-                   rms_inv_sq.size * sizeof(Fr_t), cudaMemcpyDeviceToHost);
-        fs_absorb_bytes("rmsnorm/rms_inv_sq_witness",
-                        host_rms_inv_sq.data(),
-                        host_rms_inv_sq.size() * sizeof(Fr_t));
-    }
-    {
-        const uint log_sq = ceilLog2(rms_inv_sq.size);
-        if (log_sq >= 1) {
-            auto sq_u = fs_challenge_vec("rmsnorm/rms_inv_sq_u", log_sq);
-            auto sq_v = fs_challenge_vec("rmsnorm/rms_inv_sq_v", log_sq);
-            hadamard_product_sumcheck(rms_inv_temp, rms_inv_temp, sq_u, sq_v);
+    // The two sumchecks below were added to bind rms_inv_temp, but they take no
+    // claim and compare nothing, and the inner product states one scalar
+    // relation instead of the per-row one. They are skipped in the lower-bound
+    // accounting (ZKLLM_ABL=lowerbound), which counts only work a sound proof
+    // of this stage must do.
+    if (!zkllm_abl("lowerbound")) {
+        // Absorb rms_inv_temp as a witness so FS challenges bind to it.
+        {
+            std::vector<Fr_t> host_rms_inv(rms_inv_temp.size);
+            cudaMemcpy(host_rms_inv.data(), rms_inv_temp.gpu_data,
+                       rms_inv_temp.size * sizeof(Fr_t), cudaMemcpyDeviceToHost);
+            fs_absorb_bytes("rmsnorm/rms_inv_temp_witness",
+                            host_rms_inv.data(),
+                            host_rms_inv.size() * sizeof(Fr_t));
         }
-    }
 
-    // Bind rms_inv_sq to the mean of squared inputs: enforce the algebraic
-    // relation  rms_inv_sq[i] * sum_j(X[i,j]^2) = embed_dim * UNIT  (in the
-    // appropriate fixed-point scale) via an inner-product sumcheck. Without
-    // this constraint, rms_inv_temp loaded from disk would be a free witness
-    // and the prover could supply any normalization factor.
-    {
-        FrTensor X_sq = X * X;
-        std::vector<Fr_t> X_sq_host(X_sq.size);
-        cudaMemcpy(X_sq_host.data(), X_sq.gpu_data,
-                   X_sq.size * sizeof(Fr_t), cudaMemcpyDeviceToHost);
-
-        // Per-row sum: row_sums[i] = sum_j X[i,j]^2.
-        std::vector<Fr_t> row_sums_host(seq_len);
-        for (uint i = 0; i < seq_len; ++i) {
-            Fr_t s = {0,0,0,0,0,0,0,0};
-            for (uint j = 0; j < embed_dim; ++j) {
-                s = fr_host_add(s, X_sq_host[i * embed_dim + j]);
+        // Prove rms_inv_sq = rms_inv_temp ⊙ rms_inv_temp via Hadamard sumcheck.
+        FrTensor rms_inv_sq = rms_inv_temp * rms_inv_temp;
+        {
+            std::vector<Fr_t> host_rms_inv_sq(rms_inv_sq.size);
+            cudaMemcpy(host_rms_inv_sq.data(), rms_inv_sq.gpu_data,
+                       rms_inv_sq.size * sizeof(Fr_t), cudaMemcpyDeviceToHost);
+            fs_absorb_bytes("rmsnorm/rms_inv_sq_witness",
+                            host_rms_inv_sq.data(),
+                            host_rms_inv_sq.size() * sizeof(Fr_t));
+        }
+        {
+            const uint log_sq = ceilLog2(rms_inv_sq.size);
+            if (log_sq >= 1) {
+                auto sq_u = fs_challenge_vec("rmsnorm/rms_inv_sq_u", log_sq);
+                auto sq_v = fs_challenge_vec("rmsnorm/rms_inv_sq_v", log_sq);
+                hadamard_product_sumcheck(rms_inv_temp, rms_inv_temp, sq_u, sq_v);
             }
-            row_sums_host[i] = s;
         }
 
-        // Commit-before-challenge: absorb both witness vectors before drawing
-        // the inner-product sumcheck challenge.
-        fs_absorb_bytes("rmsnorm/X_sq_row_sums",
-                        row_sums_host.data(),
-                        row_sums_host.size() * sizeof(Fr_t));
+        // Bind rms_inv_sq to the mean of squared inputs: enforce the algebraic
+        // relation  rms_inv_sq[i] * sum_j(X[i,j]^2) = embed_dim * UNIT  (in the
+        // appropriate fixed-point scale) via an inner-product sumcheck. Without
+        // this constraint, rms_inv_temp loaded from disk would be a free witness
+        // and the prover could supply any normalization factor.
+        {
+            FrTensor X_sq = X * X;
+            std::vector<Fr_t> X_sq_host(X_sq.size);
+            cudaMemcpy(X_sq_host.data(), X_sq.gpu_data,
+                       X_sq.size * sizeof(Fr_t), cudaMemcpyDeviceToHost);
 
-        FrTensor row_sums_tensor(seq_len, row_sums_host.data());
-        const uint log_seq = ceilLog2(seq_len);
-        if (log_seq >= 1) {
-            auto inv_u = fs_challenge_vec("rmsnorm/inv_sq_rowsum_u", log_seq);
-            inner_product_sumcheck(rms_inv_sq, row_sums_tensor, inv_u);
+            // Per-row sum: row_sums[i] = sum_j X[i,j]^2.
+            std::vector<Fr_t> row_sums_host(seq_len);
+            for (uint i = 0; i < seq_len; ++i) {
+                Fr_t s = {0,0,0,0,0,0,0,0};
+                for (uint j = 0; j < embed_dim; ++j) {
+                    s = fr_host_add(s, X_sq_host[i * embed_dim + j]);
+                }
+                row_sums_host[i] = s;
+            }
+
+            // Commit-before-challenge: absorb both witness vectors before drawing
+            // the inner-product sumcheck challenge.
+            fs_absorb_bytes("rmsnorm/X_sq_row_sums",
+                            row_sums_host.data(),
+                            row_sums_host.size() * sizeof(Fr_t));
+
+            FrTensor row_sums_tensor(seq_len, row_sums_host.data());
+            const uint log_seq = ceilLog2(seq_len);
+            if (log_seq >= 1) {
+                auto inv_u = fs_challenge_vec("rmsnorm/inv_sq_rowsum_u", log_seq);
+                inner_product_sumcheck(rms_inv_sq, row_sums_tensor, inv_u);
+            }
         }
     }
 

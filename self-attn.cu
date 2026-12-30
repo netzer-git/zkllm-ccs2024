@@ -17,16 +17,6 @@ static void absorb_weight_commitment(const char* label, const Weight& w) {
 }
 
 // Absorb the raw field-element contents of an FrTensor into the transcript.
-static void absorb_fr_tensor(const char* label, const FrTensor& t) {
-    if (t.size == 0) {
-        fs_absorb_bytes(label, nullptr, 0);
-        return;
-    }
-    std::vector<Fr_t> host(t.size);
-    cudaMemcpy(host.data(), t.gpu_data,
-               t.size * sizeof(Fr_t), cudaMemcpyDeviceToHost);
-    fs_absorb_bytes(label, host.data(), host.size() * sizeof(Fr_t));
-}
 
 int main(int argc, char *argv[])
 {
@@ -151,9 +141,6 @@ int main(int argc, char *argv[])
         Commitment attn_fallback_gen(
             workdir + "/self_attn.v_proj.weight-pp.bin");
 
-        // Commit all softmax segment tables before any challenge is drawn
-        softmax.commit_tables(attn_fallback_gen);
-
         FrTensor shift(seq_len), X_shifted(seq_len * seq_len);
         vector<FrTensor> X_segments, Y_segments, m_segments;
         FrTensor Y = softmax.compute(X, shift, X_shifted, X_segments, Y_segments, m_segments);    
@@ -169,24 +156,10 @@ int main(int argc, char *argv[])
         rs1.prove(out_, out__, attn_fallback_gen);
         rs2.prove(out, out_, attn_fallback_gen);
 
-        // Bind every softmax witness tensor into the transcript before any
-        // softmax-related challenge is drawn, so the prover cannot adapt its
-        // witness to the challenge.
-        absorb_fr_tensor("self_attn/softmax_Y",         Y);
-        absorb_fr_tensor("self_attn/softmax_shift",     shift);
-        absorb_fr_tensor("self_attn/softmax_X_shifted", X_shifted);
-        for (size_t i = 0; i < X_segments.size(); ++i) {
-            std::string lbl = "self_attn/softmax_X_seg_" + std::to_string(i);
-            absorb_fr_tensor(lbl.c_str(), X_segments[i]);
-        }
-        for (size_t i = 0; i < Y_segments.size(); ++i) {
-            std::string lbl = "self_attn/softmax_Y_seg_" + std::to_string(i);
-            absorb_fr_tensor(lbl.c_str(), Y_segments[i]);
-        }
-        for (size_t i = 0; i < m_segments.size(); ++i) {
-            std::string lbl = "self_attn/softmax_m_seg_" + std::to_string(i);
-            absorb_fr_tensor(lbl.c_str(), m_segments[i]);
-        }
+        // Commit the softmax auxiliary tensors (segment inputs, outputs and
+        // multiplicities, and the shift) before any softmax-related challenge
+        // is drawn, so the prover cannot adapt its witness to the challenge.
+        softmax.commit_witness(Y, X_segments, Y_segments, m_segments, shift, attn_fallback_gen);
 
         auto temp_rand = fs_challenge_vec("self_attn/attn_seg", 3);
         vector<Polynomial> proof;
